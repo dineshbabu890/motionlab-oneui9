@@ -44,7 +44,7 @@ jobs:
           gradle-version: '8.9'
 
       - name: Extract Motion Lab source
-        run:  unzip -q MotionLab-iOS27-source.zip -d build-src
+        run: unzip -q MotionLab-iOS27-source-fixed.zip -d build-src
       - name: Run source audit
         working-directory: build-src/MotionLab-OneUI9
         run: python3 tools/audit_source.py
