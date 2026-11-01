@@ -1,5 +1,5 @@
 
-name: Motion Lab Android Debug Build
+name: Motion Lab One UI 9 v0.7.0 Android Debug Build
 
 on:
   workflow_dispatch:
@@ -21,22 +21,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      
       - name: Configure Android SDK
         shell: bash
         run: |
           echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+
           if [ -z "$SDKMANAGER" ]; then
             echo "sdkmanager not found in $SDK_ROOT"
             exit 1
           fi
+
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -44,19 +50,60 @@ jobs:
           gradle-version: '8.9'
 
       - name: Extract Motion Lab source
-        run: unzip -q MotionLab-Diagnostic-v0.4.2.zip -d build-src
+        shell: bash
+        run: |
+          ZIP="MotionLab-Diagnostic-v0.4.2.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "ERROR: Source ZIP not found: $ZIP"
+            exit 1
+          fi
+
+          mkdir -p build-src
+          unzip -q "$ZIP" -d build-src
+
+          PROJECT_DIR="$(find build-src -name settings.gradle -type f -printf '%h\n' | head -n 1)"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Could not locate settings.gradle."
+            echo "Extracted files:"
+            find build-src -maxdepth 4 -type f | head -n 100
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found project at: $PROJECT_DIR"
+
+      - name: Verify project files
+        run: |
+          test -f "$PROJECT_DIR/tools/audit_source.py"
+          test -f "$PROJECT_DIR/app/build.gradle" || test -f "$PROJECT_DIR/app/build.gradle.kts"
+          echo "Project structure verified."
+
       - name: Run source audit
-        working-directory: build-src/MotionLab-OneUI9
-        run: python3 tools/audit_source.py
+        run: |
+          python3 "$PROJECT_DIR/tools/audit_source.py"
 
       - name: Build debug APK
-        working-directory: build-src/MotionLab-OneUI9
-        run: gradle --no-daemon assembleDebug
+        run: |
+          gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
+
+      - name: Prepare APK artifact
+        run: |
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Debug APK was not generated."
+            exit 1
+          fi
+
+          mkdir -p artifacts
+          cp "$APK" artifacts/MotionLab-v0.7.0-debug.apk
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: motionlab-ios27-debug-apk
-          path: build-src/MotionLab-OneUI9/app/build/outputs/apk/debug/app-debug.apk
+          name: motionlab-oneui9-v0.7.0-debug-apk
+          path: artifacts/MotionLab-v0.7.0-debug.apk
           if-no-files-found: error
           retention-days: 7
