@@ -46,40 +46,32 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Restore permanent Motion Lab signing key
+      - name: Restore permanent Motion Lab signing keystore
         shell: bash
         env:
           MOTIONLAB_KEYSTORE_BASE64: ${{ secrets.MOTIONLAB_KEYSTORE_BASE64 }}
-          MOTIONLAB_STORE_PASSWORD: ${{ secrets.MOTIONLAB_STORE_PASSWORD }}
-          MOTIONLAB_KEY_ALIAS: ${{ secrets.MOTIONLAB_KEY_ALIAS }}
-          MOTIONLAB_KEY_PASSWORD: ${{ secrets.MOTIONLAB_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          set +x
 
-          for name in MOTIONLAB_KEYSTORE_BASE64 MOTIONLAB_STORE_PASSWORD MOTIONLAB_KEY_ALIAS MOTIONLAB_KEY_PASSWORD; do
-            if [ -z "${!name:-}" ]; then
-              echo "ERROR: Required GitHub Actions secret is missing: $name"
-              exit 1
-            fi
-          done
+          if [ -z "${MOTIONLAB_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: GitHub Secret MOTIONLAB_KEYSTORE_BASE64 is missing or empty."
+            exit 1
+          fi
 
           KEYSTORE_FILE="$RUNNER_TEMP/motionlab-release.p12"
           printf '%s' "$MOTIONLAB_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           chmod 600 "$KEYSTORE_FILE"
 
           if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "ERROR: Restored keystore is empty."
+            echo "ERROR: The restored keystore file is empty. Check MOTIONLAB_KEYSTORE_BASE64."
             exit 1
           fi
 
           echo "MOTIONLAB_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-          echo "MOTIONLAB_STORE_PASSWORD=$MOTIONLAB_STORE_PASSWORD" >> "$GITHUB_ENV"
-          echo "MOTIONLAB_KEY_ALIAS=$MOTIONLAB_KEY_ALIAS" >> "$GITHUB_ENV"
-          echo "MOTIONLAB_KEY_PASSWORD=$MOTIONLAB_KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "Keystore restored. File size: $(stat -c '%s' "$KEYSTORE_FILE") bytes."
 
-          echo "Persistent signing keystore restored (contents and passwords not displayed)."
-
-      - name: Validate signing keystore, alias, private key and certificate
+      - name: Validate signing keystore and show safe diagnostics
         shell: bash
         env:
           MOTIONLAB_STORE_PASSWORD: ${{ secrets.MOTIONLAB_STORE_PASSWORD }}
@@ -87,28 +79,70 @@ jobs:
           MOTIONLAB_KEY_ALIAS: ${{ secrets.MOTIONLAB_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          KEYSTORE_FILE="$RUNNER_TEMP/motionlab-release.p12"
+          set +x
 
-          echo "Checking PKCS12 keystore and alias..."
-          keytool -list             -keystore "$KEYSTORE_FILE"             -storetype PKCS12             -storepass "$MOTIONLAB_STORE_PASSWORD"             -alias "$MOTIONLAB_KEY_ALIAS" >/dev/null
-
-          echo "Checking private-key access without changing the key..."
+          KEYSTORE_FILE="$MOTIONLAB_KEYSTORE_FILE"
+          STORE_PASS_FILE="$RUNNER_TEMP/motionlab-store-password.txt"
+          KEY_PASS_FILE="$RUNNER_TEMP/motionlab-key-password.txt"
           CSR_FILE="$RUNNER_TEMP/motionlab-signing-check.csr"
-          keytool -certreq             -keystore "$KEYSTORE_FILE"             -storetype PKCS12             -storepass "$MOTIONLAB_STORE_PASSWORD"             -keypass "$MOTIONLAB_KEY_PASSWORD"             -alias "$MOTIONLAB_KEY_ALIAS"             -file "$CSR_FILE" >/dev/null
-          test -s "$CSR_FILE"
-          rm -f "$CSR_FILE"
 
-          EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
-          ACTUAL_CERT="$(keytool -list -v             -keystore "$KEYSTORE_FILE"             -storetype PKCS12             -storepass "$MOTIONLAB_STORE_PASSWORD"             -alias "$MOTIONLAB_KEY_ALIAS" 2>/dev/null             | sed -n 's/^[[:space:]]*SHA256: //p'             | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          for name in MOTIONLAB_STORE_PASSWORD MOTIONLAB_KEY_PASSWORD MOTIONLAB_KEY_ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "ERROR: Required GitHub Actions secret is missing or empty: $name"
+              exit 1
+            fi
+          done
 
-          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-            echo "ERROR: Keystore certificate fingerprint does not match the expected Motion Lab identity."
-            echo "Expected: $EXPECTED_CERT"
-            echo "Actual:   ${ACTUAL_CERT:-not detected}"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "ERROR: Restored keystore not found or empty: $KEYSTORE_FILE"
             exit 1
           fi
 
-          echo "Keystore, alias, private-key access and certificate fingerprint verified."
+          # Store password values in protected temporary files so they are not
+          # exposed as command-line arguments or printed in the Actions log.
+          printf '%s' "$MOTIONLAB_STORE_PASSWORD" > "$STORE_PASS_FILE"
+          printf '%s' "$MOTIONLAB_KEY_PASSWORD" > "$KEY_PASS_FILE"
+          chmod 600 "$STORE_PASS_FILE" "$KEY_PASS_FILE"
+
+          echo "Step 1/3: Checking PKCS12 keystore password and alias..."
+          # Intentionally do not suppress keytool's error output. It reports
+          # whether the password, file format, or alias is the issue.
+          keytool -list \
+            -keystore "$KEYSTORE_FILE" \
+            -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" \
+            -alias "$MOTIONLAB_KEY_ALIAS"
+
+          echo "Step 2/3: Checking that the private key can be unlocked..."
+          keytool -certreq \
+            -keystore "$KEYSTORE_FILE" \
+            -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" \
+            -keypass:file "$KEY_PASS_FILE" \
+            -alias "$MOTIONLAB_KEY_ALIAS" \
+            -file "$CSR_FILE"
+          test -s "$CSR_FILE"
+          rm -f "$CSR_FILE"
+
+          echo "Step 3/3: Checking the expected certificate fingerprint..."
+          keytool -list -v \
+            -keystore "$KEYSTORE_FILE" \
+            -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" \
+            -alias "$MOTIONLAB_KEY_ALIAS" \
+            | tee "$RUNNER_TEMP/motionlab-certificate-details.txt"
+
+          EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
+          ACTUAL_CERT="$(sed -n 's/^[[:space:]]*SHA256: //p' "$RUNNER_TEMP/motionlab-certificate-details.txt" | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
+          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+            echo "ERROR: The restored keystore certificate does not match the expected Motion Lab signing identity."
+            echo "Expected fingerprint: $EXPECTED_CERT"
+            echo "Actual fingerprint:   ${ACTUAL_CERT:-not detected}"
+            exit 1
+          fi
+
+          echo "SUCCESS: Keystore, alias, private-key access, and certificate fingerprint all verified."
 
       - name: Locate and extract Motion Lab source ZIP
         shell: bash
@@ -150,15 +184,25 @@ jobs:
         run: |
           set -euo pipefail
           test -f "$PROJECT_DIR/tools/audit_source.py"
+
           if [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
             echo "ERROR: This workflow expects app/build.gradle (Groovy DSL)."
             exit 1
           fi
-          grep -q "MOTIONLAB_KEYSTORE_FILE" "$PROJECT_DIR/app/build.gradle"
-          grep -q "motionLabPersistent" "$PROJECT_DIR/app/build.gradle"
-          echo "Project and persistent signing configuration verified."
 
-      - name: Run source audit
+          if ! grep -q 'MOTIONLAB_KEYSTORE_FILE' "$PROJECT_DIR/app/build.gradle"; then
+            echo "ERROR: app/build.gradle does not contain the persistent signing configuration. Update app/build.gradle inside the source ZIP."
+            exit 1
+          fi
+
+          if ! grep -q 'motionLabPersistent' "$PROJECT_DIR/app/build.gradle"; then
+            echo "ERROR: app/build.gradle is missing the motionLabPersistent signing config."
+            exit 1
+          fi
+
+          echo "Project files and persistent signing configuration verified."
+
+      - name: Run Motion Lab source audit
         shell: bash
         run: |
           set -euo pipefail
@@ -166,8 +210,13 @@ jobs:
 
       - name: Build signed debug APK
         shell: bash
+        env:
+          MOTIONLAB_STORE_PASSWORD: ${{ secrets.MOTIONLAB_STORE_PASSWORD }}
+          MOTIONLAB_KEY_ALIAS: ${{ secrets.MOTIONLAB_KEY_ALIAS }}
+          MOTIONLAB_KEY_PASSWORD: ${{ secrets.MOTIONLAB_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          set +x
           gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
 
       - name: Verify APK and signing certificate
@@ -186,23 +235,24 @@ jobs:
             exit 1
           fi
 
-          echo "===== APK file SHA-256 (not the signing certificate) ====="
+          echo "===== APK file SHA-256 (file digest, not signing certificate) ====="
           sha256sum "$APK"
 
           echo "===== APK signing certificate ====="
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" \
+            | tee "$RUNNER_TEMP/motionlab-apk-signing-details.txt"
 
           EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
-          ACTUAL_CERT="$("$APKSIGNER" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          ACTUAL_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' "$RUNNER_TEMP/motionlab-apk-signing-details.txt" | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
 
           if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-            echo "ERROR: APK signing certificate does not match the permanent Motion Lab certificate."
-            echo "Expected: $EXPECTED_CERT"
-            echo "Actual:   ${ACTUAL_CERT:-not detected}"
+            echo "ERROR: The APK signing certificate does not match the permanent Motion Lab certificate."
+            echo "Expected fingerprint: $EXPECTED_CERT"
+            echo "Actual fingerprint:   ${ACTUAL_CERT:-not detected}"
             exit 1
           fi
 
-          echo "Signing certificate matches the permanent Motion Lab identity."
+          echo "SUCCESS: APK is signed with the permanent Motion Lab certificate."
 
       - name: Prepare APK artifact
         shell: bash
@@ -224,4 +274,10 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "${RUNNER_TEMP}/motionlab-release.p12"
+          rm -f \
+            "${RUNNER_TEMP}/motionlab-release.p12" \
+            "${RUNNER_TEMP}/motionlab-store-password.txt" \
+            "${RUNNER_TEMP}/motionlab-key-password.txt" \
+            "${RUNNER_TEMP}/motionlab-signing-check.csr" \
+            "${RUNNER_TEMP}/motionlab-certificate-details.txt" \
+            "${RUNNER_TEMP}/motionlab-apk-signing-details.txt"
