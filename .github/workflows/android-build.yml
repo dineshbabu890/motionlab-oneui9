@@ -1,7 +1,17 @@
-name: Motion Lab v0.11.1 Signed Build
+name: Motion Lab · Dynamic Signed Android Build
 
 on:
   workflow_dispatch:
+    inputs:
+      source_zip:
+        description: "Optional exact source ZIP path. Leave blank to auto-select the highest versionCode."
+        required: false
+        type: string
+  push:
+    paths:
+      - 'MotionLab*.zip'
+      - '**/MotionLab*.zip'
+      - '.github/workflows/android-build.yml'
 
 permissions:
   contents: read
@@ -9,6 +19,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Check out repository
@@ -24,15 +35,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | head -n 1)"
-
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found in $SDK_ROOT"
             exit 1
           fi
-
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
@@ -53,58 +62,35 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-
           if [ -z "${MOTIONLAB_KEYSTORE_BASE64:-}" ]; then
             echo "ERROR: GitHub Secret MOTIONLAB_KEYSTORE_BASE64 is missing or empty."
             exit 1
           fi
-
           KEYSTORE_FILE="$RUNNER_TEMP/motionlab-release.p12"
           printf '%s' "$MOTIONLAB_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           chmod 600 "$KEYSTORE_FILE"
-
-          if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "ERROR: The restored keystore file is empty. Check MOTIONLAB_KEYSTORE_BASE64."
-            exit 1
-          fi
-
+          test -s "$KEYSTORE_FILE" || { echo "ERROR: Restored keystore is empty."; exit 1; }
           echo "MOTIONLAB_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-          echo "Keystore restored. File size: $(stat -c '%s' "$KEYSTORE_FILE") bytes."
+          echo "Permanent signing keystore restored."
 
-      - name: Verify restored keystore checksum
+      - name: Verify permanent keystore integrity
         shell: bash
         run: |
           set -euo pipefail
           KEYSTORE_FILE="$MOTIONLAB_KEYSTORE_FILE"
           EXPECTED_SHA256="1e42f7dba18323c543ba08f23abd30983ba4bf8c72c7abea391851c52f58d03f"
           EXPECTED_SIZE="3582"
-
-          if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "ERROR: Restored keystore is missing or empty: $KEYSTORE_FILE"
-            exit 1
-          fi
-
           ACTUAL_SIZE="$(stat -c '%s' "$KEYSTORE_FILE")"
           ACTUAL_SHA256="$(sha256sum "$KEYSTORE_FILE" | awk '{print $1}')"
-
-          echo "Restored keystore size: $ACTUAL_SIZE bytes"
-          echo "Restored keystore SHA-256: $ACTUAL_SHA256"
-
-          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
-            echo "ERROR: Keystore size does not match the verified Termux file."
-            echo "Expected size: $EXPECTED_SIZE bytes"
+          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: Restored keystore does not match the verified permanent signing file."
+            echo "Actual size: $ACTUAL_SIZE"
+            echo "Actual SHA-256: $ACTUAL_SHA256"
             exit 1
           fi
+          echo "Permanent keystore checksum verified."
 
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "ERROR: Restored keystore checksum does not match the verified Termux file."
-            echo "Expected SHA-256: $EXPECTED_SHA256"
-            exit 1
-          fi
-
-          echo "SUCCESS: GitHub restored the exact keystore verified in Termux."
-
-      - name: Validate signing keystore and show safe diagnostics
+      - name: Verify signing key and certificate
         shell: bash
         env:
           MOTIONLAB_STORE_PASSWORD: ${{ secrets.MOTIONLAB_STORE_PASSWORD }}
@@ -113,142 +99,228 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-
-          KEYSTORE_FILE="$MOTIONLAB_KEYSTORE_FILE"
-          STORE_PASS_FILE="$RUNNER_TEMP/motionlab-store-password.txt"
-          KEY_PASS_FILE="$RUNNER_TEMP/motionlab-key-password.txt"
-          CSR_FILE="$RUNNER_TEMP/motionlab-signing-check.csr"
-
           for name in MOTIONLAB_STORE_PASSWORD MOTIONLAB_KEY_PASSWORD MOTIONLAB_KEY_ALIAS; do
             if [ -z "${!name:-}" ]; then
-              echo "ERROR: Required GitHub Actions secret is missing or empty: $name"
+              echo "ERROR: Required GitHub Actions secret is missing: $name"
               exit 1
             fi
           done
 
-          if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "ERROR: Restored keystore not found or empty: $KEYSTORE_FILE"
-            exit 1
-          fi
-
-          # Store password values in protected temporary files so they are not
-          # exposed as command-line arguments or printed in the Actions log.
+          STORE_PASS_FILE="$RUNNER_TEMP/motionlab-store-password.txt"
+          KEY_PASS_FILE="$RUNNER_TEMP/motionlab-key-password.txt"
+          CSR_FILE="$RUNNER_TEMP/motionlab-signing-check.csr"
           printf '%s' "$MOTIONLAB_STORE_PASSWORD" > "$STORE_PASS_FILE"
           printf '%s' "$MOTIONLAB_KEY_PASSWORD" > "$KEY_PASS_FILE"
           chmod 600 "$STORE_PASS_FILE" "$KEY_PASS_FILE"
 
-          echo "Step 1/3: Checking PKCS12 keystore password and alias..."
-          # Intentionally do not suppress keytool's error output. It reports
-          # whether the password, file format, or alias is the issue.
-          keytool -list \
-            -keystore "$KEYSTORE_FILE" \
-            -storetype PKCS12 \
-            -storepass:file "$STORE_PASS_FILE" \
-            -alias "$MOTIONLAB_KEY_ALIAS"
-
-          echo "Step 2/3: Checking that the private key can be unlocked..."
-          keytool -certreq \
-            -keystore "$KEYSTORE_FILE" \
-            -storetype PKCS12 \
-            -storepass:file "$STORE_PASS_FILE" \
-            -keypass:file "$KEY_PASS_FILE" \
-            -alias "$MOTIONLAB_KEY_ALIAS" \
-            -file "$CSR_FILE"
+          keytool -list -keystore "$MOTIONLAB_KEYSTORE_FILE" -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" -alias "$MOTIONLAB_KEY_ALIAS"
+          keytool -certreq -keystore "$MOTIONLAB_KEYSTORE_FILE" -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" -keypass:file "$KEY_PASS_FILE" \
+            -alias "$MOTIONLAB_KEY_ALIAS" -file "$CSR_FILE"
           test -s "$CSR_FILE"
           rm -f "$CSR_FILE"
 
-          echo "Step 3/3: Checking the expected certificate fingerprint..."
-          keytool -list -v \
-            -keystore "$KEYSTORE_FILE" \
-            -storetype PKCS12 \
-            -storepass:file "$STORE_PASS_FILE" \
-            -alias "$MOTIONLAB_KEY_ALIAS" \
+          keytool -list -v -keystore "$MOTIONLAB_KEYSTORE_FILE" -storetype PKCS12 \
+            -storepass:file "$STORE_PASS_FILE" -alias "$MOTIONLAB_KEY_ALIAS" \
             | tee "$RUNNER_TEMP/motionlab-certificate-details.txt"
-
           EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
           ACTUAL_CERT="$(sed -n 's/^[[:space:]]*SHA256: //p' "$RUNNER_TEMP/motionlab-certificate-details.txt" | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-
           if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-            echo "ERROR: The restored keystore certificate does not match the expected Motion Lab signing identity."
-            echo "Expected fingerprint: $EXPECTED_CERT"
-            echo "Actual fingerprint:   ${ACTUAL_CERT:-not detected}"
+            echo "ERROR: Permanent Motion Lab signing certificate mismatch."
+            echo "Expected: $EXPECTED_CERT"
+            echo "Actual: ${ACTUAL_CERT:-not detected}"
             exit 1
           fi
+          echo "Permanent signing certificate verified."
 
-          echo "SUCCESS: Keystore, alias, private-key access, and certificate fingerprint all verified."
-
-      - name: Locate and extract Motion Lab source ZIP
+      - name: Detect and extract the current Motion Lab source ZIP
+        id: source
         shell: bash
+        env:
+          SOURCE_ZIP_INPUT: ${{ github.event.inputs.source_zip || '' }}
         run: |
           set -euo pipefail
-          mapfile -t ZIP_CANDIDATES < <(
-            find . -maxdepth 2 -type f -iname 'MotionLab*.zip' -not -path './.git/*' | sort
+          python3 - "$GITHUB_WORKSPACE" "$SOURCE_ZIP_INPUT" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import re, sys
+
+          workspace = Path(sys.argv[1]).resolve()
+          requested = sys.argv[2].strip()
+          temp = Path(sys.argv[3])
+
+          if requested:
+              selected = (workspace / requested).resolve()
+              if workspace not in selected.parents or not selected.is_file():
+                  raise SystemExit("ERROR: The selected source_zip must be an existing file inside the repository.")
+              candidates = [selected]
+          else:
+              candidates = sorted(
+                  p.resolve() for p in workspace.rglob("MotionLab*.zip")
+                  if ".git" not in p.parts and "build-src" not in p.parts and "artifacts" not in p.parts
+              )
+          if not candidates:
+              raise SystemExit("ERROR: No MotionLab*.zip source archive was found in the repository.")
+
+          def inspect(path):
+              with ZipFile(path) as archive:
+                  names = archive.namelist()
+                  settings = [n for n in names if n.endswith("/settings.gradle") or n.endswith("/settings.gradle.kts")]
+                  if len(settings) != 1:
+                      raise ValueError(f"expected one Gradle settings file, found {len(settings)}")
+                  project_root = settings[0].rsplit("/", 1)[0]
+                  gradle_path = project_root + "/app/build.gradle"
+                  module_path = project_root + "/app/src/main/resources/META-INF/xposed/module.prop"
+                  if gradle_path not in names or module_path not in names:
+                      raise ValueError("missing app/build.gradle or LSPosed module.prop")
+                  gradle = archive.read(gradle_path).decode("utf-8")
+                  module_text = archive.read(module_path).decode("utf-8")
+
+              def required(pattern, label):
+                  match = re.search(pattern, gradle, re.MULTILINE)
+                  if not match:
+                      raise ValueError(f"could not read {label}")
+                  return match.group(1)
+
+              package = required(r"^\s*applicationId\s+['\"]([^'\"]+)['\"]", "applicationId")
+              code = int(required(r"^\s*versionCode\s+(\d+)\b", "versionCode"))
+              name = required(r"^\s*versionName\s+['\"]([^'\"]+)['\"]", "versionName")
+              module = dict(line.split("=", 1) for line in module_text.splitlines() if "=" in line and not line.lstrip().startswith("#"))
+              if package != "dev.aatuner":
+                  raise ValueError(f"unexpected applicationId {package!r}; expected dev.aatuner")
+              if code <= 31:
+                  raise ValueError(f"versionCode {code} is not newer than the v0.11.1 baseline (31)")
+              if module.get("versionCode") != str(code):
+                  raise ValueError("LSPosed module.prop versionCode does not match app/build.gradle")
+              module_version = module.get("version", "")
+              if not module_version or not (name == module_version or name.startswith(module_version + "-")):
+                  raise ValueError("LSPosed module.prop version does not match the Gradle release version")
+              if "MOTIONLAB_KEYSTORE_FILE" not in gradle or "motionLabPersistent" not in gradle:
+                  raise ValueError("persistent Motion Lab signing configuration is missing")
+              return {"path": path, "project_root": project_root, "package": package, "code": code, "name": name}
+
+          inspected = []
+          failures = []
+          for path in candidates:
+              try:
+                  item = inspect(path)
+                  inspected.append(item)
+                  print(f"Candidate: {path.relative_to(workspace)} -> {item['name']} ({item['code']})")
+              except Exception as exc:
+                  failures.append((path, str(exc)))
+          if requested and failures:
+              raise SystemExit(f"ERROR: Selected source ZIP is invalid: {failures[0][1]}")
+          if not inspected:
+              details = "\n".join(f" - {p}: {why}" for p, why in failures)
+              raise SystemExit("ERROR: No valid Motion Lab source ZIP found.\n" + details)
+          highest = max(item["code"] for item in inspected)
+          winners = [item for item in inspected if item["code"] == highest]
+          if len(winners) != 1:
+              raise SystemExit(
+                  "ERROR: Multiple source ZIPs share the highest versionCode " + str(highest) + ". "
+                  "Use the workflow_dispatch source_zip input to select the exact archive, or remove the duplicate."
+              )
+          chosen = winners[0]
+          env_file = Path("/dev/null")  # GITHUB_ENV and GITHUB_OUTPUT are handled by the shell below.
+          (temp / "motionlab-source-selection.txt").write_text(
+              f"{chosen['path']}\n{chosen['project_root']}\n{chosen['package']}\n{chosen['code']}\n{chosen['name']}\n",
+              encoding="utf-8"
           )
+          print(f"Selected source: {chosen['path'].relative_to(workspace)}")
+          print(f"Detected version: {chosen['name']} (versionCode {chosen['code']})")
+          PY
 
-          if [ "${#ZIP_CANDIDATES[@]}" -eq 0 ]; then
-            echo "ERROR: No source ZIP matching MotionLab*.zip was found in the repository root or one directory below."
-            exit 1
-          fi
-
-          if [ "${#ZIP_CANDIDATES[@]}" -ne 1 ]; then
-            echo "ERROR: More than one MotionLab source ZIP was found. Keep only the source ZIP you want to build:"
-            printf ' - %s\n' "${ZIP_CANDIDATES[@]}"
-            exit 1
-          fi
-
-          ZIP="${ZIP_CANDIDATES[0]}"
-          echo "Using source archive: $ZIP"
+          mapfile -t SOURCE_DATA < "$RUNNER_TEMP/motionlab-source-selection.txt"
+          ZIP="${SOURCE_DATA[0]}"
+          echo "SOURCE_ZIP_PATH=$ZIP" >> "$GITHUB_ENV"
+          echo "SOURCE_ZIP_NAME=$(basename "$ZIP")" >> "$GITHUB_ENV"
+          echo "source_zip=$(basename "$ZIP")" >> "$GITHUB_OUTPUT"
           mkdir -p build-src
           unzip -q "$ZIP" -d build-src
 
           PROJECT_DIR="$(find build-src -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)"
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Could not locate settings.gradle or settings.gradle.kts."
-            echo "Extracted files:"
-            find build-src -maxdepth 5 -type f | head -n 100
+            echo "ERROR: Could not locate Gradle project after extracting the selected archive."
             exit 1
           fi
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found project at: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Extracted project: $PROJECT_DIR"
 
-      - name: Verify project files and signing configuration
+      - name: Read and validate source version metadata
+        id: metadata
         shell: bash
         run: |
           set -euo pipefail
-          test -f "$PROJECT_DIR/tools/audit_source.py"
+          python3 - "$PROJECT_DIR" "$GITHUB_ENV" "$GITHUB_OUTPUT" <<'PY'
+          from pathlib import Path
+          import re, sys
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "ERROR: This workflow expects app/build.gradle (Groovy DSL)."
-            exit 1
-          fi
+          root = Path(sys.argv[1])
+          env_path = Path(sys.argv[2])
+          output_path = Path(sys.argv[3])
+          gradle_file = root / "app/build.gradle"
+          module_file = root / "app/src/main/resources/META-INF/xposed/module.prop"
+          if not gradle_file.is_file() or not module_file.is_file():
+              raise SystemExit("ERROR: app/build.gradle or LSPosed module.prop is missing.")
+          gradle = gradle_file.read_text(encoding="utf-8")
+          module = {}
+          for line in module_file.read_text(encoding="utf-8").splitlines():
+              if "=" in line and not line.lstrip().startswith("#"):
+                  k, v = line.split("=", 1)
+                  module[k.strip()] = v.strip()
 
-          if ! grep -q 'MOTIONLAB_KEYSTORE_FILE' "$PROJECT_DIR/app/build.gradle"; then
-            echo "ERROR: app/build.gradle does not contain the persistent signing configuration. Update app/build.gradle inside the source ZIP."
-            exit 1
-          fi
+          def required(pattern, label):
+              m = re.search(pattern, gradle, re.MULTILINE)
+              if not m:
+                  raise SystemExit(f"ERROR: Could not read {label} from app/build.gradle.")
+              return m.group(1)
 
-          if ! grep -q 'motionLabPersistent' "$PROJECT_DIR/app/build.gradle"; then
-            echo "ERROR: app/build.gradle is missing the motionLabPersistent signing config."
-            exit 1
-          fi
+          package = required(r"^\s*applicationId\s+['\"]([^'\"]+)['\"]", "applicationId")
+          version_code = int(required(r"^\s*versionCode\s+(\d+)\b", "versionCode"))
+          version_name = required(r"^\s*versionName\s+['\"]([^'\"]+)['\"]", "versionName")
+          if package != "dev.aatuner":
+              raise SystemExit(f"ERROR: Unexpected applicationId {package!r}; expected dev.aatuner to preserve app identity.")
+          if version_code <= 31:
+              raise SystemExit(f"ERROR: versionCode {version_code} is not newer than the v0.11.1 baseline (31).")
+          if module.get("versionCode") != str(version_code):
+              raise SystemExit("ERROR: LSPosed module.prop versionCode does not match app/build.gradle.")
+          module_version = module.get("version", "")
+          if not module_version or not (version_name == module_version or version_name.startswith(module_version + "-")):
+              raise SystemExit("ERROR: LSPosed module.prop version does not match the release version in app/build.gradle.")
+          if not re.fullmatch(r"[A-Za-z0-9._+ -]{1,80}", version_name):
+              raise SystemExit("ERROR: versionName contains unsupported characters for artifact naming.")
+          slug = re.sub(r"[^A-Za-z0-9._-]+", "-", version_name).strip("-.")
+          if not slug:
+              raise SystemExit("ERROR: Could not derive a safe artifact name from versionName.")
 
-          if ! grep -q 'versionCode 31' "$PROJECT_DIR/app/build.gradle" || ! grep -q "0.11.1-profiler-glass" "$PROJECT_DIR/app/build.gradle"; then
-            echo "ERROR: Source archive is not the expected v0.11.1-profiler-glass versionCode 31 project."
-            exit 1
-          fi
+          signing = ("MOTIONLAB_KEYSTORE_FILE", "motionLabPersistent")
+          if signing[0] not in gradle or signing[1] not in gradle:
+              raise SystemExit("ERROR: Persistent Motion Lab signing configuration is missing from app/build.gradle.")
 
-          if ! grep -q 'versionCode=31' "$PROJECT_DIR/app/src/main/resources/META-INF/xposed/module.prop"; then
-            echo "ERROR: LSPosed module version metadata does not match versionCode 31."
-            exit 1
-          fi
-
-          echo "Project files, v0.11.1 metadata and persistent signing configuration verified."
+          values = {
+              "APP_ID": package,
+              "APP_VERSION_CODE": str(version_code),
+              "APP_VERSION_NAME": version_name,
+              "ARTIFACT_SLUG": slug,
+          }
+          with env_path.open("a", encoding="utf-8") as f:
+              for k, v in values.items(): f.write(f"{k}={v}\n")
+          with output_path.open("a", encoding="utf-8") as f:
+              for k, v in values.items():
+                  out_key = "artifact_slug" if k == "ARTIFACT_SLUG" else k.lower()
+                  f.write(f"{out_key}={v}\n")
+          print(f"Detected package: {package}")
+          print(f"Detected version: {version_name} (versionCode {version_code})")
+          print("LSPosed and Android version metadata are consistent.")
+          PY
 
       - name: Run Motion Lab source audit
         shell: bash
         run: |
           set -euo pipefail
+          test -f "$PROJECT_DIR/tools/audit_source.py"
           python3 "$PROJECT_DIR/tools/audit_source.py" | tee "$PROJECT_DIR/STATIC_AUDIT_RESULT.txt"
 
       - name: Build signed debug APK
@@ -262,64 +334,68 @@ jobs:
           set +x
           gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
 
-      - name: Verify APK and signing certificate
+      - name: Verify APK metadata and permanent signing certificate
         shell: bash
         run: |
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: Debug APK was not generated: $APK"
-            exit 1
-          fi
-
+          test -s "$APK" || { echo "ERROR: APK was not generated."; exit 1; }
           AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
-          "$AAPT" dump badging "$APK" | tee "$RUNNER_TEMP/motionlab-apk-badging.txt"
-          grep -q "package: name='dev.aatuner' versionCode='31' versionName='0.11.1-profiler-glass'" "$RUNNER_TEMP/motionlab-apk-badging.txt"
+          BADGING="$RUNNER_TEMP/motionlab-apk-badging.txt"
+          "$AAPT" dump badging "$APK" | tee "$BADGING"
+          python3 - "$BADGING" "$APP_ID" "$APP_VERSION_CODE" "$APP_VERSION_NAME" <<'PY'
+          from pathlib import Path
+          import re, sys
+          text = Path(sys.argv[1]).read_text(encoding="utf-8")
+          expected = (sys.argv[2], sys.argv[3], sys.argv[4])
+          m = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", text)
+          if not m:
+              raise SystemExit("ERROR: Could not parse APK package/version metadata.")
+          actual = m.groups()
+          if actual != expected:
+              raise SystemExit(f"ERROR: APK metadata mismatch. Expected {expected}; got {actual}.")
+          print(f"APK metadata verified: {actual[0]} {actual[2]} ({actual[1]}).")
+          PY
 
           APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          if [ ! -x "$APKSIGNER" ]; then
-            echo "ERROR: apksigner not found or not executable: $APKSIGNER"
-            exit 1
-          fi
-
-          echo "===== APK file SHA-256 (file digest, not signing certificate) ====="
-          sha256sum "$APK"
-
-          echo "===== APK signing certificate ====="
           "$APKSIGNER" verify --verbose --print-certs "$APK" \
             | tee "$RUNNER_TEMP/motionlab-apk-signing-details.txt"
-
           EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
           ACTUAL_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' "$RUNNER_TEMP/motionlab-apk-signing-details.txt" | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-
           if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
-            echo "ERROR: The APK signing certificate does not match the permanent Motion Lab certificate."
-            echo "Expected fingerprint: $EXPECTED_CERT"
-            echo "Actual fingerprint:   ${ACTUAL_CERT:-not detected}"
+            echo "ERROR: APK signing certificate does not match the permanent Motion Lab certificate."
+            echo "Expected: $EXPECTED_CERT"
+            echo "Actual: ${ACTUAL_CERT:-not detected}"
             exit 1
           fi
-
           cp "$RUNNER_TEMP/motionlab-apk-signing-details.txt" "$RUNNER_TEMP/APK_SIGNING_CERTIFICATE.txt"
-          echo "SUCCESS: v0.11.1 APK is signed with the permanent Motion Lab certificate."
+          echo "APK signing certificate verified."
 
-      - name: Prepare APK artifact
+      - name: Prepare build artifacts
         shell: bash
         run: |
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           mkdir -p artifacts
-          cp "$APK" artifacts/MotionLab-v0.11.1-profiler-glass.apk
+          cp "$APK" "artifacts/MotionLab-${ARTIFACT_SLUG}.apk"
           cp "$RUNNER_TEMP/APK_SIGNING_CERTIFICATE.txt" artifacts/APK_SIGNING_CERTIFICATE.txt
           cp "$PROJECT_DIR/STATIC_AUDIT_RESULT.txt" artifacts/STATIC_AUDIT_RESULT.txt
-          sha256sum artifacts/MotionLab-v0.11.1-profiler-glass.apk > artifacts/APK_SHA256.txt
+          sha256sum "artifacts/MotionLab-${ARTIFACT_SLUG}.apk" > artifacts/APK_SHA256.txt
+          {
+            echo "package=$APP_ID"
+            echo "versionName=$APP_VERSION_NAME"
+            echo "versionCode=$APP_VERSION_CODE"
+            echo "projectDirectory=$PROJECT_DIR"
+            echo "sourceZip=$SOURCE_ZIP_NAME"
+          } > artifacts/BUILD_METADATA.txt
 
-      - name: Upload signed APK
+      - name: Upload signed APK and reports
         uses: actions/upload-artifact@v4
         with:
-          name: motionlab-v0.11.1-profiler-glass
+          name: motionlab-${{ steps.metadata.outputs.artifact_slug }}-signed-build
           path: artifacts/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
       - name: Remove temporary signing material
         if: always()
