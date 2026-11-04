@@ -1,4 +1,4 @@
-name: Motion Lab One UI 9 Debug Build
+name: Motion Lab One UI 9 Signed Debug Build
 
 on:
   workflow_dispatch:
@@ -46,24 +46,38 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      # Optional. Configure this secret only if you have recovered the ORIGINAL
-      # keystore that signed the APK already installed on your phone.
-      # Do not put a newly generated key here and expect it to match the old APK.
-      - name: Restore persistent debug keystore
+      - name: Restore permanent Motion Lab signing key
         shell: bash
         env:
-          MOTIONLAB_DEBUG_KEYSTORE_BASE64: ${{ secrets.MOTIONLAB_DEBUG_KEYSTORE_BASE64 }}
+          MOTIONLAB_KEYSTORE_BASE64: ${{ secrets.MOTIONLAB_KEYSTORE_BASE64 }}
+          MOTIONLAB_STORE_PASSWORD: ${{ secrets.MOTIONLAB_STORE_PASSWORD }}
+          MOTIONLAB_KEY_ALIAS: ${{ secrets.MOTIONLAB_KEY_ALIAS }}
+          MOTIONLAB_KEY_PASSWORD: ${{ secrets.MOTIONLAB_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.android"
-          if [ -n "${MOTIONLAB_DEBUG_KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$MOTIONLAB_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
-            chmod 600 "$HOME/.android/debug.keystore"
-            echo "Original/persisted debug keystore restored."
-          else
-            echo "WARNING: MOTIONLAB_DEBUG_KEYSTORE_BASE64 is not configured."
-            echo "This build will use a runner-generated debug key and may NOT update an existing installation."
+
+          for name in MOTIONLAB_KEYSTORE_BASE64 MOTIONLAB_STORE_PASSWORD MOTIONLAB_KEY_ALIAS MOTIONLAB_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "ERROR: Required GitHub Actions secret is missing: $name"
+              exit 1
+            fi
+          done
+
+          KEYSTORE_FILE="$RUNNER_TEMP/motionlab-release.p12"
+          printf '%s' "$MOTIONLAB_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "ERROR: Restored keystore is empty."
+            exit 1
           fi
+
+          echo "MOTIONLAB_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "MOTIONLAB_STORE_PASSWORD=$MOTIONLAB_STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "MOTIONLAB_KEY_ALIAS=$MOTIONLAB_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "MOTIONLAB_KEY_PASSWORD=$MOTIONLAB_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+          echo "Persistent signing keystore restored (contents and passwords not displayed)."
 
       - name: Locate and extract Motion Lab source ZIP
         shell: bash
@@ -100,13 +114,18 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Found project at: $PROJECT_DIR"
 
-      - name: Verify project files
+      - name: Verify project files and signing configuration
         shell: bash
         run: |
           set -euo pipefail
           test -f "$PROJECT_DIR/tools/audit_source.py"
-          test -f "$PROJECT_DIR/app/build.gradle" || test -f "$PROJECT_DIR/app/build.gradle.kts"
-          echo "Project structure verified."
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "ERROR: This workflow expects app/build.gradle (Groovy DSL)."
+            exit 1
+          fi
+          grep -q "MOTIONLAB_KEYSTORE_FILE" "$PROJECT_DIR/app/build.gradle"
+          grep -q "motionLabPersistent" "$PROJECT_DIR/app/build.gradle"
+          echo "Project and persistent signing configuration verified."
 
       - name: Run source audit
         shell: bash
@@ -114,13 +133,13 @@ jobs:
           set -euo pipefail
           python3 "$PROJECT_DIR/tools/audit_source.py"
 
-      - name: Build debug APK
+      - name: Build signed debug APK
         shell: bash
         run: |
           set -euo pipefail
           gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
 
-      - name: Verify APK and print signing certificate
+      - name: Verify APK and signing certificate
         shell: bash
         run: |
           set -euo pipefail
@@ -136,10 +155,23 @@ jobs:
             exit 1
           fi
 
-          echo "===== APK SHA-256 (file digest) ====="
+          echo "===== APK file SHA-256 (not the signing certificate) ====="
           sha256sum "$APK"
-          echo "===== APK signing certificate (this is the value to compare between builds) ====="
+
+          echo "===== APK signing certificate ====="
           "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          EXPECTED_CERT="cd94a152435d7978ae1f9eae5a7246da7d86e442a8ceca808065c2fc9a12cec0"
+          ACTUAL_CERT="$("$APKSIGNER" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
+          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+            echo "ERROR: APK signing certificate does not match the permanent Motion Lab certificate."
+            echo "Expected: $EXPECTED_CERT"
+            echo "Actual:   ${ACTUAL_CERT:-not detected}"
+            exit 1
+          fi
+
+          echo "Signing certificate matches the permanent Motion Lab identity."
 
       - name: Prepare APK artifact
         shell: bash
@@ -147,12 +179,18 @@ jobs:
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           mkdir -p artifacts
-          cp "$APK" artifacts/MotionLab-debug.apk
+          cp "$APK" artifacts/MotionLab-debug-signed.apk
 
-      - name: Upload debug APK
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: motionlab-debug-apk
-          path: artifacts/MotionLab-debug.apk
+          name: motionlab-debug-signed-apk
+          path: artifacts/MotionLab-debug-signed.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/motionlab-release.p12"
