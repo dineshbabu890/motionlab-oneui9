@@ -1,4 +1,4 @@
-name: Motion Lab One UI 9 Signed Debug Build
+name: Motion Lab v0.11.1 Signed Build
 
 on:
   workflow_dispatch:
@@ -233,13 +233,23 @@ jobs:
             exit 1
           fi
 
-          echo "Project files and persistent signing configuration verified."
+          if ! grep -q 'versionCode 31' "$PROJECT_DIR/app/build.gradle" || ! grep -q "0.11.1-profiler-glass" "$PROJECT_DIR/app/build.gradle"; then
+            echo "ERROR: Source archive is not the expected v0.11.1-profiler-glass versionCode 31 project."
+            exit 1
+          fi
+
+          if ! grep -q 'versionCode=31' "$PROJECT_DIR/app/src/main/resources/META-INF/xposed/module.prop"; then
+            echo "ERROR: LSPosed module version metadata does not match versionCode 31."
+            exit 1
+          fi
+
+          echo "Project files, v0.11.1 metadata and persistent signing configuration verified."
 
       - name: Run Motion Lab source audit
         shell: bash
         run: |
           set -euo pipefail
-          python3 "$PROJECT_DIR/tools/audit_source.py"
+          python3 "$PROJECT_DIR/tools/audit_source.py" | tee "$PROJECT_DIR/STATIC_AUDIT_RESULT.txt"
 
       - name: Build signed debug APK
         shell: bash
@@ -261,6 +271,10 @@ jobs:
             echo "ERROR: Debug APK was not generated: $APK"
             exit 1
           fi
+
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          "$AAPT" dump badging "$APK" | tee "$RUNNER_TEMP/motionlab-apk-badging.txt"
+          grep -q "package: name='dev.aatuner' versionCode='31' versionName='0.11.1-profiler-glass'" "$RUNNER_TEMP/motionlab-apk-badging.txt"
 
           APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ]; then
@@ -285,7 +299,8 @@ jobs:
             exit 1
           fi
 
-          echo "SUCCESS: APK is signed with the permanent Motion Lab certificate."
+          cp "$RUNNER_TEMP/motionlab-apk-signing-details.txt" "$RUNNER_TEMP/APK_SIGNING_CERTIFICATE.txt"
+          echo "SUCCESS: v0.11.1 APK is signed with the permanent Motion Lab certificate."
 
       - name: Prepare APK artifact
         shell: bash
@@ -293,13 +308,16 @@ jobs:
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           mkdir -p artifacts
-          cp "$APK" artifacts/MotionLab-debug-signed.apk
+          cp "$APK" artifacts/MotionLab-v0.11.1-profiler-glass.apk
+          cp "$RUNNER_TEMP/APK_SIGNING_CERTIFICATE.txt" artifacts/APK_SIGNING_CERTIFICATE.txt
+          cp "$PROJECT_DIR/STATIC_AUDIT_RESULT.txt" artifacts/STATIC_AUDIT_RESULT.txt
+          sha256sum artifacts/MotionLab-v0.11.1-profiler-glass.apk > artifacts/APK_SHA256.txt
 
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: motionlab-debug-signed-apk
-          path: artifacts/MotionLab-debug-signed.apk
+          name: motionlab-v0.11.1-profiler-glass
+          path: artifacts/*
           if-no-files-found: error
           retention-days: 7
 
