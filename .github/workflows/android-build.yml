@@ -71,6 +71,39 @@ jobs:
           echo "MOTIONLAB_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
           echo "Keystore restored. File size: $(stat -c '%s' "$KEYSTORE_FILE") bytes."
 
+      - name: Verify restored keystore checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$MOTIONLAB_KEYSTORE_FILE"
+          EXPECTED_SHA256="1e42f7dba18323c543ba08f23abd30983ba4bf8c72c7abea391851c52f58d03f"
+          EXPECTED_SIZE="3582"
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "ERROR: Restored keystore is missing or empty: $KEYSTORE_FILE"
+            exit 1
+          fi
+
+          ACTUAL_SIZE="$(stat -c '%s' "$KEYSTORE_FILE")"
+          ACTUAL_SHA256="$(sha256sum "$KEYSTORE_FILE" | awk '{print $1}')"
+
+          echo "Restored keystore size: $ACTUAL_SIZE bytes"
+          echo "Restored keystore SHA-256: $ACTUAL_SHA256"
+
+          if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+            echo "ERROR: Keystore size does not match the verified Termux file."
+            echo "Expected size: $EXPECTED_SIZE bytes"
+            exit 1
+          fi
+
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: Restored keystore checksum does not match the verified Termux file."
+            echo "Expected SHA-256: $EXPECTED_SHA256"
+            exit 1
+          fi
+
+          echo "SUCCESS: GitHub restored the exact keystore verified in Termux."
+
       - name: Validate signing keystore and show safe diagnostics
         shell: bash
         env:
