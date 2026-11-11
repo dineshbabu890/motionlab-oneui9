@@ -1,0 +1,19 @@
+
+name: GitHub Actions Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check runner
+        run: |
+          echo "GitHub Actions runner started successfully"
+          echo "Runner: $RUNNER_OS"
+          echo "Architecture: $RUNNER_ARCH"
