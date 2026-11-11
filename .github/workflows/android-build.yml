@@ -333,6 +333,7 @@ jobs:
           }
           add_java_test "app/src/main/java/dev/aatuner/hook/HandoffCurveMath.java" "tools/HandoffCurveMathTest.java" "dev.aatuner.hook.HandoffCurveMathTest"
           add_java_test "app/src/main/java/dev/aatuner/hook/SpatialCardMorphMath.java" "tools/SpatialCardMorphMathTest.java" "dev.aatuner.hook.SpatialCardMorphMathTest"
+          add_java_test "app/src/main/java/dev/aatuner/hook/SpatialCardMorphProgress.java" "tools/SpatialCardMorphProgressTest.java" "dev.aatuner.hook.SpatialCardMorphProgressTest"
           add_java_test "app/src/main/java/dev/aatuner/curve/TwoSegmentCurveMath.java" "tools/TwoSegmentCurveMathTest.java" "dev.aatuner.curve.TwoSegmentCurveMathTest"
           add_java_test "app/src/main/java/dev/aatuner/curve/TwoSegmentCurveMath.java" "tools/CurveJoinContinuityTest.java" "dev.aatuner.curve.CurveJoinContinuityTest"
           if [[ "${#JAVA_SOURCES[@]}" -gt 0 ]]; then
